@@ -12,10 +12,13 @@ on:
         required: false
         default: false
         type: boolean
+
   schedule:
     - cron: "17 3 * * *"
+
   push:
-    branches: [main]
+    branches:
+      - main
     paths:
       - "Dockerfile"
       - "nginx.conf"
@@ -35,6 +38,7 @@ jobs:
   build-and-publish:
     runs-on: ubuntu-latest
     timeout-minutes: 240
+
     steps:
       - name: Checkout packaging repository
         uses: actions/checkout@v4
@@ -49,18 +53,31 @@ jobs:
         with:
           script: |
             const requested = (process.env.REQUESTED_TAG || '').trim();
-            const repo = {owner:'storytold', repo:'figcraft'};
+
+            const repo = {
+              owner: 'storytold',
+              repo: 'figcraft'
+            };
+
             const result = requested
-              ? await github.rest.repos.getReleaseByTag({...repo, tag:requested})
+              ? await github.rest.repos.getReleaseByTag({
+                  ...repo,
+                  tag: requested
+                })
               : await github.rest.repos.getLatestRelease(repo);
+
             const release = result.data;
-            if (!release.tag_name) throw new Error('No official release tag');
-            core.setOutput('tag',release.tag_name);
-            core.setOutput('url',release.html_url);
-            core.setOutput('body',release.body || '');
-            core.setOutput('name',release.name || `FigCraft ${release.tag_name}`);
-            core.setOutput('prerelease',String(release.prerelease));
-            core.setOutput('published_at',release.published_at || '');
+
+            if (!release.tag_name) {
+              throw new Error('No official release tag');
+            }
+
+            core.setOutput('tag', release.tag_name);
+            core.setOutput('url', release.html_url);
+            core.setOutput('body', release.body || '');
+            core.setOutput('name', release.name || `FigCraft ${release.tag_name}`);
+            core.setOutput('prerelease', String(release.prerelease));
+            core.setOutput('published_at', release.published_at || '');
 
       - name: Check local release
         id: release-check
@@ -70,15 +87,26 @@ jobs:
           FORCE_REBUILD: ${{ inputs.force_rebuild }}
         with:
           script: |
-            let exists=false;
+            let exists = false;
+
             try {
-              await github.rest.repos.getReleaseByTag({...context.repo,tag:process.env.TAG});
-              exists=true;
-            } catch(error) {
-              if(error.status !== 404) throw error;
+              await github.rest.repos.getReleaseByTag({
+                ...context.repo,
+                tag: process.env.TAG
+              });
+
+              exists = true;
+            } catch (error) {
+              if (error.status !== 404) {
+                throw error;
+              }
             }
-            const forced=process.env.FORCE_REBUILD==='true'||context.eventName==='push';
-            core.setOutput('skip',String(exists&&!forced));
+
+            const forced =
+              process.env.FORCE_REBUILD === 'true' ||
+              context.eventName === 'push';
+
+            core.setOutput('skip', String(exists && !forced));
 
       - name: Checkout official FigCraft release
         if: steps.release-check.outputs.skip != 'true'
@@ -102,6 +130,8 @@ jobs:
         id: source
         shell: bash
         run: |
+          set -euo pipefail
+
           echo "short=$(git -C upstream rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
           echo "full=$(git -C upstream rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "fonts=$(git -C craft-fonts rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -121,11 +151,15 @@ jobs:
         if: steps.release-check.outputs.skip != 'true'
         shell: bash
         run: |
+          set -euo pipefail
+
           test -f upstream/apps/figcraft-web/Trunk.toml
           test -f upstream/apps/figcraft-web/index.html
           test -f upstream/Cargo.lock
+
           test -f craft-fonts/fonts/manifest.txt
           test -f craft-fonts/fonts/latin-manifest.txt
+
           test -f upstream/LICENSE-MIT
           test -f upstream/LICENSE-APACHE
 
@@ -138,50 +172,122 @@ jobs:
           CRAFT_FONTS_REQUIRED: "1"
         run: trunk build --release
 
-      - name: Validate generated site and WASM size
+      - name: Validate generated site and report WASM size
         if: steps.release-check.outputs.skip != 'true'
         shell: bash
         run: |
           set -euo pipefail
-          SITE=upstream/dist/web
-          test -s "$SITE/index.html"
-          find "$SITE" -maxdepth 1 -name '*.js' -type f | grep -q .
-          find "$SITE" -maxdepth 1 -name '*.wasm' -type f | grep -q .
+
+          SITE="upstream/dist/web"
+          WASM_SIZE_THRESHOLD=26214400
+
+          echo "Validating FigCraft Web build output..."
+
+          # Verify the generated entry point.
+          if [[ ! -s "$SITE/index.html" ]]; then
+            echo "::error::Missing or empty index.html"
+            exit 1
+          fi
+
+          # Collect generated JavaScript and WebAssembly files.
+          shopt -s nullglob
+
+          js_files=("$SITE"/*.js)
+          wasm_files=("$SITE"/*.wasm)
+
+          if (( ${#js_files[@]} == 0 )); then
+            echo "::error::No JavaScript files found"
+            exit 1
+          fi
+
+          if (( ${#wasm_files[@]} == 0 )); then
+            echo "::error::No WebAssembly files found"
+            exit 1
+          fi
+
+          # Verify that JavaScript files are not empty.
+          for file in "${js_files[@]}"; do
+            if [[ ! -f "$file" || ! -s "$file" ]]; then
+              echo "::error::Invalid JavaScript file: $file"
+              exit 1
+            fi
+          done
+
+          # Ensure asset URLs remain compatible with subpath hosting.
           if grep -Eq '(src|href)="/[^/]' "$SITE/index.html"; then
             echo "::error::Root-absolute asset URLs break subpath hosting"
             exit 1
           fi
-          for file in "$SITE"/*.wasm; do
-            size=$(wc -c < "$file")
-            echo "$(basename "$file"): $size bytes"
-            if (( size > 26214400 )); then
-              echo "::error::WASM exceeds upstream 25 MiB distribution limit"
+
+          # Validate WebAssembly files and report their size.
+          #
+          # The upstream 25 MiB threshold is relevant to certain
+          # static hosting platforms, such as Cloudflare Pages.
+          #
+          # Docker and NGINX do not impose this restriction.
+          # Exceeding the threshold must therefore remain non-blocking.
+          for file in "${wasm_files[@]}"; do
+            if [[ ! -f "$file" || ! -s "$file" ]]; then
+              echo "::error::Invalid WebAssembly file: $file"
               exit 1
             fi
+
+            size=$(wc -c < "$file")
+            size_mib=$(awk -v bytes="$size" 'BEGIN { printf "%.2f", bytes / 1048576 }')
+
+            echo "$(basename "$file"): $size bytes ($size_mib MiB)"
+
+            if (( size > WASM_SIZE_THRESHOLD )); then
+              echo "::warning::$(basename "$file") exceeds the upstream 25 MiB distribution threshold ($size_mib MiB). Docker/NGINX publication will continue."
+            fi
           done
+
+          echo "FigCraft Web build output successfully validated."
 
       - name: Prepare temporary Docker build context
         if: steps.release-check.outputs.skip != 'true'
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p docker-context/site docker-context/legal
+
+          mkdir -p docker-context/site
+          mkdir -p docker-context/legal
+
           cp -a upstream/dist/web/. docker-context/site/
-          cp packaging/Dockerfile packaging/nginx.conf packaging/.dockerignore docker-context/
+
+          cp packaging/Dockerfile \
+             packaging/nginx.conf \
+             packaging/.dockerignore \
+             docker-context/
+
+          # Preserve upstream licenses and attribution notices.
           for file in LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md ASSETS.md; do
-            if [[ -f "upstream/$file" ]]; then cp "upstream/$file" docker-context/legal/; fi
+            if [[ -f "upstream/$file" ]]; then
+              cp "upstream/$file" docker-context/legal/
+            fi
           done
+
           if [[ -d upstream/licenses ]]; then
             cp -a upstream/licenses docker-context/legal/upstream-licenses
           fi
-          find craft-fonts -type f \( -iname '*license*' -o -iname '*ofl*' -o -iname '*notice*' \) -print0 |
+
+          # Preserve shared font licenses and attribution notices.
+          find craft-fonts -type f \
+            \( -iname '*license*' -o -iname '*ofl*' -o -iname '*notice*' \) \
+            -print0 |
             while IFS= read -r -d '' file; do
               relative="${file#craft-fonts/}"
+
               mkdir -p "docker-context/legal/craft-fonts/$(dirname "$relative")"
+
               cp "$file" "docker-context/legal/craft-fonts/$relative"
             done
+
+          # Verify the prepared Docker context.
           test -s docker-context/site/index.html
           test -f docker-context/Dockerfile
+          test -f docker-context/nginx.conf
+          test -f docker-context/.dockerignore
 
       - name: Set up QEMU
         if: steps.release-check.outputs.skip != 'true'
@@ -243,9 +349,10 @@ jobs:
           RELEASE_DIGEST: ${{ steps.build.outputs.digest }}
         with:
           script: |
-            const tag=process.env.RELEASE_TAG;
-            const image='ghcr.io/mikapst/figcraft-web';
-            const body=[
+            const tag = process.env.RELEASE_TAG;
+            const image = 'ghcr.io/mikapst/figcraft-web';
+
+            const body = [
               `Community-maintained Docker packaging for **${process.env.RELEASE_NAME}**.`,
               '',
               '## Docker image',
@@ -266,16 +373,39 @@ jobs:
               '',
               'This is independent Docker packaging, not an official upstream distribution.'
             ].join('\n');
+
             let existing;
+
             try {
-              existing=(await github.rest.repos.getReleaseByTag({...context.repo,tag})).data;
-            } catch(error) {
-              if(error.status !== 404) throw error;
+              existing = (
+                await github.rest.repos.getReleaseByTag({
+                  ...context.repo,
+                  tag
+                })
+              ).data;
+            } catch (error) {
+              if (error.status !== 404) {
+                throw error;
+              }
             }
-            const args={...context.repo,name:`FigCraft Web ${tag}`,body,
-              draft:false,prerelease:process.env.RELEASE_PRERELEASE==='true'};
-            if(existing) {
-              await github.rest.repos.updateRelease({...args,release_id:existing.id});
+
+            const args = {
+              ...context.repo,
+              name: `FigCraft Web ${tag}`,
+              body,
+              draft: false,
+              prerelease: process.env.RELEASE_PRERELEASE === 'true'
+            };
+
+            if (existing) {
+              await github.rest.repos.updateRelease({
+                ...args,
+                release_id: existing.id
+              });
             } else {
-              await github.rest.repos.createRelease({...args,tag_name:tag,target_commitish:context.sha});
+              await github.rest.repos.createRelease({
+                ...args,
+                tag_name: tag,
+                target_commitish: context.sha
+              });
             }
